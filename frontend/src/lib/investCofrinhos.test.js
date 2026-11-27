@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { balanceAgeDays, groupSuggestions, isStaleBalance, STALE_DAYS }
-  from './investCofrinhos.js'
+import { balanceAgeDays, bucketTicker, groupSuggestions, isStaleBalance, STALE_DAYS,
+  takenTickers } from './investCofrinhos.js'
 
 const today = new Date(2026, 10, 3)   // 03/11/2026, hora local
 
@@ -39,4 +39,13 @@ test('agrupa sugestões por cofrinho e monta os links', () => {
   assert.equal(carro.ticker, null)
   assert.equal(carro.net, 0)
   assert.deepEqual(carro.links, [])
+})
+
+test('caixinha nova não pode reusar um ticker que já existe', () => {
+  const taken = takenTickers({ positions: [{ ticker: 'VIAGEM' }],
+    trades: [{ ticker: 'ANTIGA' }], quotes: { BBAS3: {} } })
+  assert.equal(taken.has(bucketTicker(' Viagem ')), true)
+  assert.equal(taken.has(bucketTicker('antiga')), true)
+  assert.equal(taken.has('BBAS3'), true)
+  assert.equal(taken.has(bucketTicker('Viagem Japão')), false)
 })

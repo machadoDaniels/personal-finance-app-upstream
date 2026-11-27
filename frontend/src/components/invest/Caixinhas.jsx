@@ -7,7 +7,8 @@ import {
 import { brl, fullDate, money } from '../../lib/format.js'
 import { buildBucketReconciliations } from '../../lib/investBuckets.js'
 import { envelopeHistory, linkedCount } from '../../lib/investEnvelopes.js'
-import { balanceAgeDays, groupSuggestions, isStaleBalance, STALE_DAYS }
+import { balanceAgeDays, bucketTicker, groupSuggestions, isStaleBalance, STALE_DAYS,
+  takenTickers }
   from '../../lib/investCofrinhos.js'
 import { Modal } from '../ui/Modal.jsx'
 import { Button, Card, Empty } from '../ui/primitives.jsx'
@@ -203,10 +204,12 @@ function EnvelopeModal({ row, data, onClose, onUpdate, onOpenLedger }) {
   )
 }
 
-function NewBucketModal({ accountId, node, initialName = '', onClose, onConfirm, busy }) {
+function NewBucketModal({ accountId, node, initialName = '', taken, onClose, onConfirm,
+  busy }) {
   const [name, setName] = useState(initialName)
   const [value, setValue] = useState('')
-  const ticker = name.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '-').slice(0, 24)
+  const ticker = bucketTicker(name)
+  const exists = taken.has(ticker)
 
   return (
     <Modal open onOpenChange={(next) => !next && onClose()} title="Nova caixinha"
@@ -226,9 +229,11 @@ function NewBucketModal({ accountId, node, initialName = '', onClose, onConfirm,
               py-2 text-right" />
         </label>
         {ticker && <p className="text-[13px] text-subtle">Identificador: {ticker}</p>}
+        {exists && <p className="text-[13px] text-red">Já existe um ativo com esse
+          identificador. Use outro nome: criar por cima mudaria a conta e o saldo dele.</p>}
         <div className="flex justify-end gap-2 pt-1">
           <Button variant="ghost" onClick={onClose}>Cancelar</Button>
-          <Button variant="primary" disabled={!ticker || busy}
+          <Button variant="primary" disabled={!ticker || exists || busy}
             onClick={() => onConfirm({
               asset: { ticker, name: name.trim(), node, account: accountId,
                 valuation: 'balance', target_pct: 0, sector: 'CDB' },
@@ -377,7 +382,9 @@ export function Caixinhas({ data, onApply, busy, onOpenLedger }) {
                         ? <> · caixinha <b className="text-text">{group.ticker}</b></>
                         : group.net <= 0.005
                           ? ' · tudo que entrou já saiu (cofrinho zerado?)'
-                          : ' · ainda não existe na carteira'}
+                          : group.candidates.length
+                            ? ` · mais de uma caixinha parecida: ${group.candidates.join(', ')}`
+                            : ' · ainda não existe na carteira'}
                     </p>
                   </div>
                   {group.ticker ? (
@@ -482,7 +489,7 @@ export function Caixinhas({ data, onApply, busy, onOpenLedger }) {
       )}
       {creating && (
         <NewBucketModal accountId={creating.accountId} node={creating.node} busy={busy}
-          initialName={creating.name || ''}
+          initialName={creating.name || ''} taken={takenTickers(data)}
           onClose={() => setCreating(null)} onConfirm={createBucket} />
       )}
     </div>

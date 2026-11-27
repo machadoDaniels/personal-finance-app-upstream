@@ -22,6 +22,20 @@ export function isStaleBalance(position, today = new Date(), days = STALE_DAYS) 
   return age == null || age > days
 }
 
+// Identificador de uma caixinha nova, derivado do nome
+export const bucketTicker = (name) =>
+  String(name || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '-').slice(0, 24)
+
+// Tickers que já existem: o apply mescla `assets` num ticker existente, então criar uma
+// caixinha com um deles moveria aquele ativo de conta e zeraria o saldo dele.
+export function takenTickers(data = {}) {
+  return new Set([
+    ...(data.positions || []).map((p) => p.ticker),
+    ...(data.trades || []).map((t) => t.ticker),
+    ...Object.keys(data.quotes || {}),
+  ].filter(Boolean))
+}
+
 // Agrupa as sugestões por cofrinho. Com ticker: vira `links` pronto para o apply
 // (valor sempre positivo; aporte/resgate sai do sinal do lançamento no Python).
 // Sem ticker: o cofrinho ainda não existe na carteira.

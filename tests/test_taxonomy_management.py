@@ -24,6 +24,7 @@ WRITES = []
 # não vazar para os outros arquivos de teste (ex.: report.generate do pipeline).
 _PATCHED = [(sheets, "read_records"), (sheets, "write_records"),
             (sheets, "write_taxonomy_records"), (sheets, "read_config"),
+            (sheets, "write_config"),
             (report, "generate")]
 
 
@@ -46,7 +47,9 @@ def _install_memory_backend():
     sheets.read_records = _read
     sheets.write_records = _write
     sheets.write_taxonomy_records = lambda rows: _write("Taxonomy", rows)
-    sheets.read_config = lambda key, default=None: copy.deepcopy(default)
+    sheets.read_config = lambda key, default=None: copy.deepcopy(
+        STORE.get("Config", {}).get(key, default))
+    sheets.write_config = _write_config
     # Domain tests assert the call boundary through its durable-error case below;
     # report generation itself is covered by the pipeline test.
     report.generate = lambda **kwargs: None
@@ -80,6 +83,9 @@ def reset():
 
 
 def _read(tab): return copy.deepcopy(STORE.get(tab, []))
+def _write_config(key, value):
+    WRITES.append(("Config:" + key, copy.deepcopy(value)))
+    STORE.setdefault("Config", {})[key] = copy.deepcopy(value)
 def _write(tab, rows):
     WRITES.append((tab, copy.deepcopy(list(rows))))
     STORE[tab] = copy.deepcopy(list(rows))
@@ -92,7 +98,7 @@ def test_preview_is_stable_and_counts_each_split_part_without_writing():
     assert one["impact"] == {"normalTransactions": 2, "rules": 2,
                              "splitTransactions": 1, "splitParts": 2}
     assert one["fingerprint"] == two["fingerprint"] and WRITES == []
-    STORE["Ledger"][0]["category"] = "Outros"
+    STORE["Ledger"][0]["subcategory"] = "Luz"
     assert T.preview({"kind": "rename-category", "category": "Casa", "newCategory": "Moradia"})["fingerprint"] != one["fingerprint"]
 
 
@@ -102,7 +108,9 @@ def test_create_and_rename_preserve_treatment_and_references_in_safe_write_order
     assert p["impact"] == {"normalTransactions": 0, "rules": 0,
                            "splitTransactions": 0, "splitParts": 0}
     assert T.apply(p["operation"], p["fingerprint"], True)["ok"]
-    assert STORE["Taxonomy"][-1] == {"Category": "Viagem", "Subcategories": "", "Treatment": "movimento"}
+    assert STORE["Taxonomy"][-1] == {"Category": "Viagem", "Subcategories": "",
+                                     "Treatment": "movimento", "Color": None, "Icon": None,
+                                     "Essential": False}
     p = T.preview({"kind": "rename-category", "category": "Casa", "newCategory": "Moradia"})
     result = T.apply(p["operation"], p["fingerprint"], True)
     assert result["ok"]
@@ -166,11 +174,19 @@ def test_apply_rejects_unconfirmed_stale_or_corrupt_state_before_write():
         else: raise AssertionError("confirmation/token must be required")
     assert not WRITES
     STORE["Ledger"][2]["splits"][0]["amount"] = -1
-    p = T.preview({"kind": "delete-category", "category": "Casa"})
-    try: T.apply(p["operation"], p["fingerprint"], True)
+    try: T.preview({"kind": "delete-category", "category": "Casa"})
     except T.TaxonomyError as exc: assert "não soma" in str(exc)
-    else: raise AssertionError("corrupt split must not be persisted")
+    else: raise AssertionError("corrupt split must be reported before confirmation")
     assert not WRITES
+
+
+def test_split_with_one_cent_rounding_does_not_block_operations():
+    # mesma tolerância do categorize: partes que somam 1 centavo a menos são aceitas
+    reset()
+    STORE["Ledger"][2]["splits"] = [
+        {"amount": -40.0, "category": "Casa", "subcategory": "Aluguel", "note": "a"},
+        {"amount": -59.99, "category": "Casa", "subcategory": "Aluguel", "note": "b"}]
+    _apply({"kind": "create-category", "category": "Viagem", "treatment": "fluxo"})
 
 
 def test_every_attempted_rename_write_failure_is_a_refresh_required_partial_state():
@@ -242,9 +258,8 @@ def test_rejects_invalid_split_top_level_references_before_write():
         reset()
         STORE["Ledger"][2]["category"] = category
         STORE["Ledger"][2]["subcategory"] = subcategory
-        p = T.preview({"kind": "create-subcategory", "category": "Casa", "subcategory": "Gás"})
         try:
-            T.apply(p["operation"], p["fingerprint"], True)
+            T.preview({"kind": "create-subcategory", "category": "Casa", "subcategory": "Gás"})
         except T.TaxonomyError as exc:
             assert "lançamento split" in str(exc)
         else:
@@ -305,3 +320,105 @@ if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             fn(); print("ok ", name)
+
+
+def _apply(operation):
+    p = T.preview(operation)
+    result = T.apply(p["operation"], p["fingerprint"], True)
+    assert result["ok"], result
+    return result
+
+
+def test_every_write_keeps_color_icon_and_essential():
+    reset()
+    STORE["Taxonomy"][1].update({"Color": "#ff0000", "Icon": "home", "Essential": True})
+    _apply({"kind": "create-subcategory", "category": "Reserva", "subcategory": "Viagem"})
+    assert T.load_meta()["Casa"] == {"color": "#ff0000", "icon": "home", "essential": True}
+    WRITES.clear()
+    _apply({"kind": "rename-category", "category": "Casa", "newCategory": "Moradia"})
+    bridge = next(rows for tab, rows in WRITES if tab == "Taxonomy")
+    assert {r["Category"]: r["Color"] for r in bridge}["Casa"] == "#ff0000"
+    assert {r["Category"]: r["Color"] for r in bridge}["Moradia"] == "#ff0000"
+    assert T.load_meta() == {"Moradia": {"color": "#ff0000", "icon": "home",
+                                         "essential": True}}
+
+
+def test_rename_category_moves_budgets_subcategory_meta_and_pluggy_map():
+    reset()
+    STORE["Config"] = {"budgets": {
+        "spending": {"recurring": {"Casa": 900, "Outros": 50},
+                     "months": {"2026-05": {"Casa": 1200}}},
+        "savings_plan": {"recurring": {}, "months": {}}}}
+    STORE["SubcategoryMeta"] = [{"Category": "Casa", "Subcategory": "Luz",
+                                 "Color": "#00f", "Icon": None}]
+    STORE["PluggyMap"] = [{"PluggyCategory": "Housing", "Category": "Casa",
+                           "Subcategory": "Aluguel"},
+                          {"PluggyCategory": "Other", "Category": "Outros",
+                           "Subcategory": "A revisar"}]
+    _apply({"kind": "rename-category", "category": "Casa", "newCategory": "Moradia"})
+    assert [tab for tab, _ in WRITES] == ["Taxonomy", "Ledger", "Rules", "SubcategoryMeta",
+                                         "PluggyMap", "Config:budgets", "Taxonomy"]
+    spending = STORE["Config"]["budgets"]["spending"]
+    assert spending["recurring"] == {"Moradia": 900, "Outros": 50}
+    assert spending["months"]["2026-05"] == {"Moradia": 1200}
+    assert STORE["SubcategoryMeta"][0]["Category"] == "Moradia"
+    assert [(r["Category"], r["Subcategory"]) for r in STORE["PluggyMap"]] == [
+        ("Moradia", "Aluguel"), ("Outros", "A revisar")]
+    assert T.load_subcategory_meta(T.load()) == {"Moradia": {"Luz": {"color": "#00f",
+                                                                     "icon": None}}}
+
+
+def test_rename_subcategory_moves_meta_and_pluggy_map_but_not_other_categories():
+    reset()
+    STORE["SubcategoryMeta"] = [{"Category": "Casa", "Subcategory": "Aluguel",
+                                 "Color": "#0f0", "Icon": None},
+                                {"Category": "Casa", "Subcategory": "Luz",
+                                 "Color": "#00f", "Icon": None}]
+    STORE["PluggyMap"] = [{"PluggyCategory": "Rent", "Category": "Casa",
+                           "Subcategory": "Aluguel"}]
+    _apply({"kind": "rename-subcategory", "category": "Casa", "subcategory": "Aluguel",
+            "newSubcategory": "Moradia"})
+    assert [(r["Category"], r["Subcategory"]) for r in STORE["SubcategoryMeta"]] == [
+        ("Casa", "Moradia"), ("Casa", "Luz")]
+    assert STORE["PluggyMap"][0]["Subcategory"] == "Moradia"
+    assert "Config" not in STORE, "nada de poupança mudou: Config fica como está"
+
+
+def test_renaming_a_savings_destination_subcategory_keeps_it_out_of_spending():
+    reset()
+    _apply({"kind": "rename-subcategory", "category": "Reserva", "subcategory": "Aporte",
+            "newSubcategory": "Aplicação"})
+    assert STORE["Config"]["invest_destination_subcategories"] == ["Resgate", "Aplicação"]
+
+    reset()   # outra categoria de poupança ainda usa "Aporte": o nome antigo continua
+    STORE["Taxonomy"].append({"Category": "Investimentos", "Subcategories": "Aporte",
+                              "Treatment": "poupança"})
+    _apply({"kind": "rename-subcategory", "category": "Reserva", "subcategory": "Aporte",
+            "newSubcategory": "Aplicação"})
+    assert STORE["Config"]["invest_destination_subcategories"] == [
+        "Aporte", "Resgate", "Aplicação"]
+
+
+def test_delete_category_drops_its_budget_and_meta():
+    reset()
+    STORE["Taxonomy"][1].update({"Color": "#ff0000"})
+    STORE["Config"] = {"budgets": {"spending": {"recurring": {"Casa": 900, "Outros": 50},
+                                                "months": {"2026-05": {"Casa": 1}}}}}
+    _apply({"kind": "delete-category", "category": "Casa"})
+    assert [tab for tab, _ in WRITES] == ["Ledger", "Rules", "Config:budgets", "Taxonomy"]
+    assert STORE["Config"]["budgets"]["spending"] == {"recurring": {"Outros": 50},
+                                                      "months": {"2026-05": {}}}
+    assert "Casa" not in T.load_meta()
+
+
+def test_change_outside_ledger_and_rules_makes_the_preview_stale():
+    reset()
+    p = T.preview({"kind": "rename-category", "category": "Casa", "newCategory": "Moradia"})
+    STORE["Config"] = {"budgets": {"spending": {"recurring": {"Casa": 900}, "months": {}}}}
+    try:
+        T.apply(p["operation"], p["fingerprint"], True)
+    except T.TaxonomyError as exc:
+        assert exc.kind == "stale"
+    else:
+        raise AssertionError("orçamento mudou depois da prévia")
+    assert not WRITES

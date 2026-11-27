@@ -80,6 +80,9 @@ def apply_edits(edits: list[dict]) -> dict:
         if "category" in base:
             base.update(category_source="manual", rule_id=None,
                         needs_review=False, reviewed=True)
+        elif "splits" in base:
+            # refazer o split na mão resolve a revisão (a remoção de categoria marca o split)
+            base.update(needs_review=False, reviewed=True)
         for transaction_id in edit.get("ids") or []:
             row = rows.get(transaction_id)
             if row is None:

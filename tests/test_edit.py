@@ -55,6 +55,15 @@ def test_categoria_manual_vence_regra_e_mapa():
     assert fields["reviewed"] is True and fields["rule_id"] is None
 
 
+def test_split_refeito_na_mao_sai_da_revisao():
+    """A remoção de categoria marca o split para revisão; refazer o split resolve."""
+    enviados = _fake_backend()
+    edit.apply_edits([{"ids": ["aaa"], "fields": {"splits": [
+        {"amount": -10, "category": "Alimentação", "subcategory": "Lazer", "note": ""}]}}])
+    _, fields = enviados[0]
+    assert fields["needs_review"] is False and fields["reviewed"] is True
+
+
 def test_varios_ids_viram_um_batch_so():
     enviados = _fake_backend()
     res = edit.apply_edits([{"ids": IDS, "fields": {"excluded": True}}])

@@ -21,6 +21,7 @@ from pathlib import Path
 from . import ledger as L
 from . import rules as R
 from . import sheets
+from .invest.ledger_link import DESTINATION_KEY, DESTINATION_SUBCATEGORIES
 
 # Tratamento de cada categoria: como o dinheiro é tratado nos relatórios.
 #   fluxo     → conta em Receitas/Gastos (padrão)
@@ -256,8 +257,23 @@ def validate_operation(operation, tax=None, treatments=None):
 
 
 def _read_state():
-    tax, treatments = load_all()
-    return tax, treatments, L.load_ledger(), R.load_rules()
+    tax, treatments, meta = load_full()
+    return tax, treatments, meta, L.load_ledger(), R.load_rules(), _read_refs()
+
+
+def _read_rows(tab):
+    try:
+        return sheets.read_records(tab)
+    except sheets.SheetsError:   # aba opcional que ainda não existe
+        return None
+
+
+def _read_refs():
+    """Outros lugares que guardam nome de categoria/subcategoria fora do Ledger e das Rules."""
+    return {"subcategory_meta": _read_rows("SubcategoryMeta"),
+            "pluggy_map": _read_rows("PluggyMap"),
+            "budgets": sheets.read_config("budgets", None),
+            "destinations": sheets.read_config(DESTINATION_KEY, None)}
 
 
 def _matches(op, category, subcategory):
@@ -294,11 +310,11 @@ def _impact(op, ledger, rules):
             "splitTransactions": split_transactions, "splitParts": split_parts}
 
 
-def _fingerprint(tax, treatments, ledger, rules):
+def _fingerprint(tax, treatments, ledger, rules, meta=None, refs=None):
     # Full records make manual changes to a relevant row detectably stale and keep
     # the protocol simple/auditable.  JSON's sorted keys gives deterministic hashes.
-    snapshot = {"taxonomy": tax, "treatments": treatments,
-                "ledger": ledger, "rules": rules.get("rules", [])}
+    snapshot = {"taxonomy": tax, "treatments": treatments, "meta": meta or {},
+                "ledger": ledger, "rules": rules.get("rules", []), "refs": refs or {}}
     payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
@@ -387,6 +403,86 @@ def _future_state(op, tax, treatments, ledger, rules):
     return tax, treatments, compat_tax, compat_treatments, ledger, rules
 
 
+def _rekey(values, old, new=None):
+    """Move (ou, sem `new`, remove) a chave `old` de um dict de orçamento."""
+    if not isinstance(values, dict) or old not in values:
+        return False
+    value = values.pop(old)
+    if new is not None:
+        values[new] = value
+    return True
+
+
+def _future_refs(op, final_tax, treatments, meta, refs):
+    """Meta da Taxonomy e referências fora do Ledger/Rules depois da operação.
+
+    Devolve (meta final, meta da ponte de compatibilidade, [(fase, aba/chave, valor)]).
+    Renomear leva o nome junto para todo lugar; remover categoria tira o teto dela do
+    orçamento (senão ele continua somando no planejado). Referência a nome removido em
+    SubcategoryMeta e PluggyMap é ignorada na leitura, então fica como está."""
+    kind, cat = op["kind"], op.get("category")
+    meta, refs = copy.deepcopy(meta), copy.deepcopy(refs)
+    compat_meta = copy.deepcopy(meta)
+    writes = []
+    if kind == "rename-category" and cat in meta:
+        compat_meta[op["newCategory"]] = copy.deepcopy(meta[cat])
+        meta[op["newCategory"]] = meta.pop(cat)
+    if kind == "delete-category":
+        meta.pop(cat, None)
+
+    if kind.startswith("rename"):
+        def moved(c, s):
+            if kind == "rename-category":
+                return op["newCategory"], s
+            return c, op["newSubcategory"]
+
+        for phase, tab, key in (("subcategory-meta-migration", "SubcategoryMeta",
+                                 "subcategory_meta"),
+                                ("pluggy-map-migration", "PluggyMap", "pluggy_map")):
+            rows, changed = refs[key], False
+            for row in rows or []:
+                c, s = (row.get("Category") or "").strip(), (row.get("Subcategory") or "").strip()
+                if _matches(op, c, s or None):
+                    row["Category"], row["Subcategory"] = moved(c, s or None)
+                    changed = True
+            if changed:
+                writes.append((phase, ("records", tab), rows))
+
+    budgets = refs["budgets"]
+    if isinstance(budgets, dict) and kind in ("rename-category", "delete-category"):
+        new = op.get("newCategory")
+        changed = False
+        for section in ("spending", "savings_plan"):
+            block = budgets.get(section) or {}
+            changed |= _rekey(block.get("recurring"), cat, new)
+            for month in (block.get("months") or {}).values():
+                changed |= _rekey(month, cat, new)
+        if changed:
+            writes.append(("budgets-migration", ("config", "budgets"), budgets))
+
+    if kind == "rename-subcategory" and treatments.get(cat) == "poupança":
+        old, new = op["subcategory"], op["newSubcategory"]
+        current = list(refs["destinations"] or DESTINATION_SUBCATEGORIES)
+        if old in current:
+            names = current + ([new] if new not in current else [])
+            # outra categoria de poupança ainda usa o nome antigo: ele continua valendo
+            if not any(old in (subs or []) for c, subs in final_tax.items()
+                       if treatments.get(c) == "poupança"):
+                names.remove(old)
+            if names != current:
+                writes.append(("destination-subcategories-migration",
+                               ("config", DESTINATION_KEY), names))
+    return meta, compat_meta, writes
+
+
+def _write_ref(target, value):
+    kind, name = target
+    if kind == "records":
+        sheets.write_records(name, value)
+    else:
+        sheets.write_config(name, value)
+
+
 def _validate_final(tax, ledger, rules):
     for rec in ledger.values():
         # A split may intentionally omit its top-level pair, but if either
@@ -400,7 +496,8 @@ def _validate_final(tax, ledger, rules):
         splits = rec.get("splits") or []
         if splits:
             cents = sum(round(float(p.get("amount", 0)) * 100) for p in splits)
-            if cents != round(float(L.effective_amount(rec)) * 100):
+            # mesma tolerância do categorize: 1 centavo de arredondamento entre as partes
+            if abs(cents - round(float(L.effective_amount(rec)) * 100)) > 1:
                 raise TaxonomyError(f"split de {rec.get('id')} não soma o valor efetivo")
             for part in splits:
                 if not valid(tax, part.get("category"), part.get("subcategory")):
@@ -411,16 +508,24 @@ def _validate_final(tax, ledger, rules):
 
 
 def preview(operation):
-    tax, treatments, ledger, rules = _read_state()
+    tax, treatments, meta, ledger, rules, refs = _read_state()
     op = validate_operation(operation, tax, treatments)
+    # o que impediria o apply aparece já na prévia, antes de a pessoa confirmar
+    final_tax, _, _, _, final_ledger, final_rules = _future_state(op, tax, treatments,
+                                                                  ledger, rules)
+    _validate_final(final_tax, final_ledger, final_rules)
     return {"ok": True, "operation": op, "impact": _impact(op, ledger, rules),
-            "fingerprint": _fingerprint(tax, treatments, ledger, rules)}
+            "fingerprint": _fingerprint(tax, treatments, ledger, rules, meta, refs)}
 
 
-def _write_tax(tax, treatments):
+def _write_tax(tax, treatments, meta):
+    # A aba inteira é regravada: cor, ícone e essencial vão junto, senão somem.
     sheets.write_taxonomy_records([
         {"Category": cat, "Subcategories": ", ".join(subs or []),
-         "Treatment": _norm_treatment(treatments.get(cat), cat)}
+         "Treatment": _norm_treatment(treatments.get(cat), cat),
+         "Color": (meta.get(cat) or {}).get("color"),
+         "Icon": (meta.get(cat) or {}).get("icon"),
+         "Essential": bool((meta.get(cat) or {}).get("essential"))}
         for cat, subs in tax.items()])
 
 
@@ -428,27 +533,34 @@ def apply(operation, fingerprint, confirmed):
     """Apply a previewed intent. Returns structured failures after durable writes."""
     if confirmed is not True:
         raise TaxonomyError("confirme explicitamente a alteração")
-    tax, treatments, ledger, rules = _read_state()
+    tax, treatments, meta, ledger, rules, refs = _read_state()
     op = validate_operation(operation, tax, treatments)
-    actual = _fingerprint(tax, treatments, ledger, rules)
+    actual = _fingerprint(tax, treatments, ledger, rules, meta, refs)
     if not isinstance(fingerprint, str) or fingerprint != actual:
         raise TaxonomyError("a prévia venceu; atualize a prévia antes de confirmar",
                             status=409, kind="stale")
     final_tax, final_treatments, compat_tax, compat_treatments, final_ledger, final_rules = \
         _future_state(op, tax, treatments, ledger, rules)
     _validate_final(final_tax, final_ledger, final_rules)
+    final_meta, compat_meta, ref_writes = _future_refs(op, final_tax, treatments, meta, refs)
+    # as referências de fora migram antes da taxonomia final, como Ledger e Rules
+    refs_phase = [(phase, lambda target=target, value=value: _write_ref(target, value))
+                  for phase, target, value in ref_writes]
     writes = []
     if op["kind"] in ("create-category", "create-subcategory"):
-        writes = [("taxonomy", lambda: _write_tax(final_tax, final_treatments))]
+        writes = [("taxonomy", lambda: _write_tax(final_tax, final_treatments, final_meta))]
     elif op["kind"].startswith("rename"):
-        writes = [("taxonomy-compatibility", lambda: _write_tax(compat_tax, compat_treatments)),
+        writes = [("taxonomy-compatibility",
+                   lambda: _write_tax(compat_tax, compat_treatments, compat_meta)),
                   ("ledger-migration", lambda: L.save_ledger(final_ledger)),
                   ("rules-migration", lambda: R.save_rules(final_rules)),
-                  ("taxonomy-final", lambda: _write_tax(final_tax, final_treatments))]
+                  *refs_phase,
+                  ("taxonomy-final", lambda: _write_tax(final_tax, final_treatments, final_meta))]
     else:
         writes = [("ledger-migration", lambda: L.save_ledger(final_ledger)),
                   ("rules-migration", lambda: R.save_rules(final_rules)),
-                  ("taxonomy-final", lambda: _write_tax(final_tax, final_treatments))]
+                  *refs_phase,
+                  ("taxonomy-final", lambda: _write_tax(final_tax, final_treatments, final_meta))]
     for phase, writer in writes:
         # A remote request can succeed after its client raises (or a taxonomy
         # resize can already have mutated the sheet).  Rename destinations are

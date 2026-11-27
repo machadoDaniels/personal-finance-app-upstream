@@ -144,7 +144,7 @@ export function TransactionsTable({ txns, openEdit, openReimburse, saveEdit, tit
   const accOpts = useMemo(
     () => [...new Set(txns.map((t) => t.account_name))].sort(), [txns])
   // uma passada só: o índice é reusado por todas as linhas da tabela
-  const pares = useMemo(() => buildPairIndex(txns), [txns])
+  const pares = useMemo(() => buildPairIndex(txns, treatments), [txns, treatments])
   const tagOpts = useMemo(
     () => [...new Set(txns.flatMap((transaction) => transaction.tags || []))].sort(),
     [txns])

@@ -77,7 +77,8 @@ export function EditModal({ open, onClose, txns, taxonomy, allTxns, availableTag
 
   // de onde saiu → para onde foi (só faz sentido com 1 lançamento)
   const par = useMemo(() => (txns.length === 1
-    ? buildPairIndex(allTxns).get(first.id) || null : null), [txns, first, allTxns])
+    ? buildPairIndex(allTxns, treatments).get(first.id) || null : null),
+  [txns, first, allTxns, treatments])
   const fl = fluxo(first, par)
 
   const single = txns.length === 1

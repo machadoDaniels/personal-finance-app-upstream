@@ -14,13 +14,19 @@ const dia = (d) => Date.parse(`${d}T00:00:00Z`) / 86400000
 // undefined dá "mesma conta" e mata todo par silenciosamente — foi o que aconteceu.
 const conta = (t) => t.account_id || t.account_name || ''
 
+// Só entra quem pode ser transferência: gasto ou receita já categorizados (fluxo)
+// coincidem em valor com um PIX de acerto, e linha rasurada é duplicata.
+const elegivel = (t, treatments) => !t.excluded && !t.splits?.length
+  && (!t.category || (treatments[t.category] || 'fluxo') !== 'fluxo')
+
 /** Map(id -> lançamento do outro lado). Uma passada, indexado por valor. */
-export function buildPairIndex(txns) {
+export function buildPairIndex(txns, treatments = {}) {
   const idx = new Map()
   if (!txns?.length) return idx
 
   const porValor = new Map()
   for (const t of txns) {
+    if (!elegivel(t, treatments)) continue
     const v = Math.round(Math.abs(t.signed_amount || 0) * 100)
     if (!v) continue
     if (!porValor.has(v)) porValor.set(v, [])
@@ -38,6 +44,10 @@ export function buildPairIndex(txns) {
       // ambíguo (mais de um candidato) não vira par
       if (cands.length === 1) idx.set(t.id, cands[0])
     }
+  }
+  // o par vale só se for único dos dois lados: duas saídas com o mesmo destino ficam sem par
+  for (const [id, par] of idx) {
+    if (idx.get(par.id)?.id !== id) idx.delete(id)
   }
   return idx
 }

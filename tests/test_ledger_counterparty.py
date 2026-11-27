@@ -27,3 +27,14 @@ def test_nome_da_contraparte_continua_tendo_prioridade():
 def test_sem_nome_e_sem_documento_fica_vazio():
     record = _pix(SimpleNamespace(name=None, document_number=None))
     assert record["counterparty"] is None
+
+
+def test_lojista_vem_antes_do_documento():
+    """Sem o nome no PIX, o lojista (como já era antes) ainda ganha do documento."""
+    tx = transaction_stub()
+    tx.merchant = SimpleNamespace(name="Padaria Exemplo", cnpj=None, category=None)
+    doc = SimpleNamespace(type="CNPJ", value="00.000.000/0001-00")
+    tx.payment_data = SimpleNamespace(payer=None, payment_method="PIX",
+                                      receiver=SimpleNamespace(name=None, document_number=doc))
+    record = ledger.normalize(tx, account_stub(), "item-id", LOCAL_TIMEZONE)
+    assert record["counterparty"] == "Padaria Exemplo"
